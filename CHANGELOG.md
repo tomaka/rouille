@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+- Fix request smuggling in `proxy::proxy` and `proxy::full_proxy` (CVE-2026-67181). The body was sent decoded but with
+  the `Transfer-Encoding` header of the client. The proxy now writes its own `Content-Length` or `Transfer-Encoding`.
+- Require `tiny-http` 0.12.2, which rejects CR and LF in headers, to fix response splitting (CVE-2026-66746). A response
+  header with an invalid name or value is not sent.
+
 ## Version 3.6.2
 - Expose `new_ssl` feature for `rustls` support from `tiny-http`.
 - Switch to `sha1-smol` for a smaller footprint, more stable hash library.

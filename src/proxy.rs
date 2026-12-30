@@ -167,11 +167,21 @@ where
         if header == "Connection" {
             continue;
         }
+        // These headers describe how the client framed the body. tiny-http has already decoded
+        // it, so forwarding them as is would let the client choose where the destination server
+        // thinks that the body ends. `BodyFraming` writes them again below.
+        if header.eq_ignore_ascii_case("Transfer-Encoding")
+            || header.eq_ignore_ascii_case("Content-Length")
+        {
+            continue;
+        }
 
         socket.write_all(format!("{}: {}\r\n", header, value).as_bytes())?;
     }
+    let framing = BodyFraming::from_request(request);
+    framing.write_header(&mut socket)?;
     socket.write_all(b"Connection: close\r\n\r\n")?;
-    io::copy(&mut data, &mut socket)?;
+    framing.write_body(&mut data, &mut socket)?;
 
     let mut socket = io::BufReader::new(socket);
 
@@ -226,6 +236,78 @@ where
     })
 }
 
+/// How the body of a request is delimited when it is sent to the destination server.
+#[derive(Debug, PartialEq, Eq)]
+enum BodyFraming {
+    /// The request has no body.
+    Empty,
+    /// The body is exactly this number of bytes.
+    Length(u64),
+    /// The length isn't known in advance, so the body is sent with the chunked coding. Contains
+    /// the value of the `Transfer-Encoding` header, whose last coding is always `chunked`.
+    Chunked(String),
+}
+
+impl BodyFraming {
+    fn from_request(request: &Request) -> BodyFraming {
+        let has_header = |name| request.header(name).is_some();
+
+        if !has_header("Transfer-Encoding") {
+            match request.header("Content-Length").map(|v| v.parse()) {
+                None => return BodyFraming::Empty,
+                Some(Ok(length)) => return BodyFraming::Length(length),
+                Some(Err(_)) => (),
+            }
+        }
+
+        // tiny-http only removes the chunked coding, any other coding is still applied.
+        let mut codings: Vec<&str> = request
+            .headers()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("Transfer-Encoding"))
+            .flat_map(|(_, value)| value.split(','))
+            .map(|coding| coding.trim())
+            .filter(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("chunked"))
+            .collect();
+        codings.push("chunked");
+        BodyFraming::Chunked(codings.join(", "))
+    }
+
+    fn write_header<W: Write>(&self, out: &mut W) -> io::Result<()> {
+        match *self {
+            BodyFraming::Empty => Ok(()),
+            BodyFraming::Length(length) => write!(out, "Content-Length: {}\r\n", length),
+            BodyFraming::Chunked(ref codings) => {
+                write!(out, "Transfer-Encoding: {}\r\n", codings)
+            }
+        }
+    }
+
+    fn write_body<R: Read, W: Write>(&self, body: &mut R, out: &mut W) -> io::Result<()> {
+        match *self {
+            BodyFraming::Empty => Ok(()),
+            // Never send more than what was announced.
+            BodyFraming::Length(length) => io::copy(&mut body.take(length), out).map(|_| ()),
+            BodyFraming::Chunked(_) => {
+                let mut buffer = [0; 8 * 1024];
+                loop {
+                    let len = match body.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(len) => len,
+                        Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        // The last chunk isn't sent, so that the destination server knows that
+                        // the body is incomplete.
+                        Err(e) => return Err(e),
+                    };
+                    write!(out, "{:x}\r\n", len)?;
+                    out.write_all(&buffer[..len])?;
+                    out.write_all(b"\r\n")?;
+                }
+                out.write_all(b"0\r\n\r\n")
+            }
+        }
+    }
+}
+
 /// Error that can happen when calling `full_proxy`.
 #[derive(Debug)]
 pub enum FullProxyError {
@@ -262,5 +344,100 @@ where
         Err(ProxyError::IoError(_)) => Ok(Response::text("Gateway Time-out").with_status_code(504)),
         Err(ProxyError::HttpParseError) => Ok(Response::text("Bad Gateway").with_status_code(502)),
         Err(ProxyError::BodyAlreadyExtracted) => Err(FullProxyError::BodyAlreadyExtracted),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{full_proxy, ProxyConfig};
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+    use std::thread;
+    use std::time::Duration;
+    use Server;
+
+    /// Sends `request` through a rouille server that calls `full_proxy`, and returns the bytes
+    /// that the destination server received.
+    fn forwarded(request: &[u8]) -> String {
+        let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+        let backend_addr: SocketAddr = backend.local_addr().unwrap();
+        let backend = thread::spawn(move || {
+            let (mut socket, _) = backend.accept().unwrap();
+            // The proxy keeps the connection open while it waits for the response.
+            socket
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            let mut received = Vec::new();
+            let _ = socket.read_to_end(&mut received);
+            socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            String::from_utf8(received).unwrap()
+        });
+
+        let server = Server::new("127.0.0.1:0", move |request| {
+            full_proxy(
+                request,
+                ProxyConfig {
+                    addr: backend_addr,
+                    replace_host: None,
+                },
+            )
+            .unwrap()
+        })
+        .unwrap();
+        let server_addr = server.server_addr();
+        let (_handle, stop) = server.stoppable();
+        let mut client = TcpStream::connect(server_addr).unwrap();
+        client.write_all(request).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let received = backend.join().unwrap();
+        let _ = stop.send(());
+        received
+    }
+
+    // CVE-2026-67181: the body was sent decoded but with the `Transfer-Encoding` of the client, so
+    // the content of a chunk could end the body and start another request.
+    #[test]
+    fn chunked_body_is_chunked_again() {
+        let received = forwarded(
+            b"POST / HTTP/1.1\r\nHost: a\r\ntransfer-encoding: chunked\r\nConnection: close\r\n\r\n\
+              1f\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\n\r\n\r\n0\r\n\r\n",
+        );
+        let (head, body) = received.split_at(received.find("\r\n\r\n").unwrap() + 4);
+        assert_eq!(head.to_lowercase().matches("transfer-encoding").count(), 1);
+        assert!(head.contains("Transfer-Encoding: chunked\r\n"));
+        assert!(!head.to_lowercase().contains("content-length"));
+        assert_eq!(
+            body,
+            "1f\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\n\r\n\r\n0\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn other_transfer_codings_are_kept() {
+        let received = forwarded(
+            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n\
+              3\r\nabc\r\n0\r\n\r\n",
+        );
+        assert!(received.contains("\r\nTransfer-Encoding: gzip, chunked\r\n"));
+        assert!(received.ends_with("\r\n\r\n3\r\nabc\r\n0\r\n\r\n"));
+    }
+
+    #[test]
+    fn content_length_body_is_forwarded() {
+        let received = forwarded(b"POST / HTTP/1.1\r\nHost: a\r\ncontent-length: 5\r\n\r\nhello");
+        assert_eq!(received.to_lowercase().matches("content-length").count(), 1);
+        assert!(received.contains("\r\nContent-Length: 5\r\n"));
+        assert!(received.ends_with("\r\n\r\nhello"));
+    }
+
+    // With `Connection: upgrade` tiny-http gives access to everything that follows the headers.
+    #[test]
+    fn bytes_after_a_request_without_body_are_not_forwarded() {
+        let received = forwarded(
+            b"GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\n\r\n\
+              GET /smuggled HTTP/1.1\r\n\r\n",
+        );
+        assert!(received.ends_with("\r\n\r\n"));
+        assert!(!received.contains("smuggled"));
     }
 }
