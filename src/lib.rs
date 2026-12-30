@@ -1072,7 +1072,63 @@ impl<'a> Read for RequestBody<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
     use Request;
+    use Response;
+    use Server;
+
+    /// Sends raw bytes to a server that uses `handler`, and returns the raw response.
+    fn raw_response<F>(handler: F, request: &[u8]) -> String
+    where
+        F: Send + Sync + 'static + Fn(&Request) -> Response,
+    {
+        let server = Server::new("127.0.0.1:0", handler).unwrap();
+        let addr = server.server_addr();
+        let (_handle, stop) = server.stoppable();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(request).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        let _ = stop.send(());
+        response
+    }
+
+    // CVE-2026-66746
+    #[test]
+    fn line_breaks_in_response_header_are_not_sent() {
+        for line_break in &["%0d%0a", "%0a", "%0d"] {
+            let request = format!(
+                "GET /?p=a{}X-Injected:%20b HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+                line_break
+            );
+            let response = raw_response(
+                |request| {
+                    Response::text("ok")
+                        .with_additional_header("X-Param", request.get_param("p").unwrap())
+                },
+                request.as_bytes(),
+            );
+            assert!(response.starts_with("HTTP/1.1 200 "));
+            assert!(!response.contains("X-Injected"));
+        }
+    }
+
+    // CVE-2026-66746
+    #[test]
+    fn line_breaks_in_session_cookie_are_not_sent() {
+        let response = raw_response(
+            |request| {
+                ::session::session(request, "SID", 3600, |session| {
+                    session.id();
+                    Response::text("ok")
+                })
+            },
+            b"GET / HTTP/1.1\r\nHost: a\r\nCookie: SID=a\rX-Injected: b\r\n\
+              Connection: close\r\n\r\n",
+        );
+        assert!(!response.contains("X-Injected"));
+    }
 
     #[test]
     fn header() {
